@@ -1,0 +1,120 @@
+- name: Release one commit as containers
+  hosts: conduit
+  become: true
+
+  tasks:
+    # ---- what the server needs: Docker and a web server ----
+    - name: Install Docker, Compose and the web server
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2, caddy]
+        update_cache: true
+        cache_valid_time: 3600
+
+    # ---- the secrets stay on the server, as before ----
+    - name: Create the folder for the secrets
+      ansible.builtin.file:
+        path: /etc/conduit
+        state: directory
+        mode: "0700"
+
+    - name: Create the API secrets once and never overwrite them
+      ansible.builtin.copy:
+        dest: /etc/conduit/conduit.env
+        force: false
+        mode: "0600"
+        content: |
+          APP_ENV=prod
+          SECRET_KEY={{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}
+          JWT_SECRET_KEY={{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}
+          POSTGRES_HOST=127.0.0.1
+          POSTGRES_PORT=5432
+          POSTGRES_DB=conduit
+          POSTGRES_USER=conduit
+          POSTGRES_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}
+      no_log: true
+
+    - name: Create the frontend secrets once and never overwrite them
+      ansible.builtin.copy:
+        dest: /etc/conduit/web.env
+        force: false
+        mode: "0600"
+        content: |
+          PORT=3000
+          REACT_PUBLIC_API_ENDPOINT=http://127.0.0.1:8000/api
+          SESSION_SECRET={{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}
+      no_log: true
+
+    # ---- the release: one file and one version number ----
+    - name: Create the folder of the application
+      ansible.builtin.file:
+        path: /opt/conduit
+        state: directory
+        mode: "0755"
+
+    - name: Describe the containers
+      ansible.builtin.copy:
+        src: compose.yaml
+        dest: /opt/conduit/compose.yaml
+        mode: "0644"
+
+    - name: Choose the version to run
+      ansible.builtin.copy:
+        dest: /opt/conduit/.env
+        content: "TAG={{ revision }}\n"
+        mode: "0644"
+
+    - name: Download the images of this version
+      ansible.builtin.command: docker compose pull
+      args:
+        chdir: /opt/conduit
+      changed_when: false
+
+    - name: Start this version and wait until it is healthy
+      ansible.builtin.command: docker compose up -d --wait --wait-timeout 180
+      args:
+        chdir: /opt/conduit
+      register: up
+      changed_when: "'Start' in up.stderr"
+
+    # ---- the web server in front, as in Lesson 4 ----
+    - name: Configure the web server
+      ansible.builtin.template:
+        src: Caddyfile.j2
+        dest: /etc/caddy/Caddyfile
+        mode: "0644"
+      notify: Reload the web server
+
+    - name: Start the web server now and after every reboot
+      ansible.builtin.systemd_service:
+        name: caddy
+        state: started
+        enabled: true
+
+    - name: Apply the web server change now
+      ansible.builtin.meta: flush_handlers
+
+    # ---- the check ----
+    - name: Check that the frontend answers
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/
+      register: page
+      retries: 30
+      delay: 1
+      until: page.status == 200
+
+    - name: Ask the API which version runs
+      ansible.builtin.command: docker compose exec -T api curl -fs http://127.0.0.1:8000/api/health-check
+      args:
+        chdir: /opt/conduit
+      register: health
+      changed_when: false
+
+    - name: Show the running version
+      ansible.builtin.debug:
+        msg: "{{ health.stdout }}"
+
+  handlers:
+    - name: Reload the web server
+      ansible.builtin.systemd_service:
+        name: caddy
+        state: reloaded
